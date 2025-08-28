@@ -1,0 +1,618 @@
+import React, { useEffect, useRef, useState } from "react";
+
+// Aplikasi Mewarnai Gratis – Versi Crayon + Logo + Template Kategori
+// Fitur:
+// - Alat Crayon (tekstur krayon), Penghapus, Ember Isi (Fill)
+// - Upload gambar sendiri + pilih template siap pakai (Buah, Sayur, Hewan, Transportasi)
+// - Tambah logo (upload), atur skala, tampil/sembunyikan
+// - Warna, ukuran kuas, kepadatan tekstur crayon, toleransi fill
+// - Undo / Redo, Bersihkan, Unduh PNG
+// - Mobile friendly (Pointer Events), berjalan 100% client‑side
+
+export default function ColoringApp() {
+  const containerRef = useRef(null);
+  const canvasRef = useRef(null);
+  const [ctx, setCtx] = useState(null);
+  const [tool, setTool] = useState("crayon"); // crayon | eraser | fill
+  const [color, setColor] = useState("#ff3b3b");
+  const [brushSize, setBrushSize] = useState(22);
+  const [crayonDensity, setCrayonDensity] = useState(0.8); // 0.2–1.2
+  const [tolerance, setTolerance] = useState(20); // 0–100
+  const [isDrawing, setIsDrawing] = useState(false);
+  const lastPointRef = useRef({ x: 0, y: 0 });
+  const [hasImage, setHasImage] = useState(false);
+
+  // Logo
+  const [logoImg, setLogoImg] = useState(null);
+  const [showLogo, setShowLogo] = useState(true);
+  const [logoScale, setLogoScale] = useState(1); // 1x, 0.5–2
+
+  // Undo/Redo stack
+  const undoStackRef = useRef([]);
+  const redoStackRef = useRef([]);
+
+  // ====== TEMPLATE GALLERY (SVG line‑art dalam data URI) ======
+  // Catatan: desain sederhana agar ringan. Bisa diganti dengan aset brand.
+  const svg = {
+    apple: encodeURI(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='100%' height='100%' fill='white'/><g fill='none' stroke='#111' stroke-width='10' stroke-linecap='round' stroke-linejoin='round'><path d='M325 120c0 0-20-22-48-12-36 12-40 56-40 56'/><path d='M256 176c-96 0-144 60-144 136s56 136 144 136 144-60 144-136-48-136-144-136z'/><path d='M256 176s12-40 56-48'/></g></svg>`
+    ),
+    banana: encodeURI(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='100%' height='100%' fill='white'/><g fill='none' stroke='#111' stroke-width='10' stroke-linecap='round' stroke-linejoin='round'><path d='M80 320c48 64 160 112 272 48 24-14 48-34 64-64-40 8-88 0-120-24-40-30-72-82-72-130-32 56-48 130-144 170z'/></g></svg>`
+    ),
+    carrot: encodeURI(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='100%' height='100%' fill='white'/><g fill='none' stroke='#111' stroke-width='10' stroke-linecap='round' stroke-linejoin='round'><path d='M96 128c48 0 80 16 80 16-32 0-48 16-48 16 24 0 48 8 48 8-40 40-80 88-96 136-8 24-8 48 8 64 16 16 40 16 64 8 48-16 96-56 136-96 0 0 8-24 8-48 0 0-16 16-16 48 0 0-16-32-48-48' /><path d='M256 64c16 0 32 16 32 32 0 0-16-16-32-16-16 0-32 16-32 16 0-16 16-32 32-32z'/></g></svg>`
+    ),
+    fish: encodeURI(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='100%' height='100%' fill='white'/><g fill='none' stroke='#111' stroke-width='10' stroke-linecap='round' stroke-linejoin='round'><path d='M88 256c56-64 152-96 248-72l56-40 8 64c32 32 32 48 0 80l-8 64-56-40c-96 24-192-8-248-72z'/><circle cx='272' cy='224' r='8' /></g></svg>`
+    ),
+    car: encodeURI(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='100%' height='100%' fill='white'/><g fill='none' stroke='#111' stroke-width='10' stroke-linecap='round' stroke-linejoin='round'><path d='M80 320h352l-16-64c-8-32-32-48-64-48H192l-48-48H96c-16 0-32 16-32 32v128z'/><circle cx='160' cy='352' r='32' /><circle cx='352' cy='352' r='32' /></g></svg>`
+    ),
+    boat: encodeURI(
+      `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='100%' height='100%' fill='white'/><g fill='none' stroke='#111' stroke-width='10' stroke-linecap='round' stroke-linejoin='round'><path d='M96 288h128l48-128 48 128h96l-32 48c-48 48-144 48-192 48s-112 0-160-48z'/><path d='M96 384c16 16 48 32 160 32s144-16 160-32'/></g></svg>`
+    ),
+  };
+
+  const templates = {
+    Buah: [svg.apple, svg.banana],
+    Sayur: [svg.carrot],
+    Hewan: [svg.fish],
+    "Alat Transportasi": [svg.car, svg.boat],
+  };
+  const [activeCat, setActiveCat] = useState("Buah");
+
+  // ====== DPI & Canvas ======
+  const getDPR = () => (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+
+  const initCanvasSize = () => {
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    if (!container || !canvas) return;
+    const dpr = getDPR();
+
+    // Rasio default 3:2
+    const widthCSS = Math.min(1200, container.clientWidth - 16);
+    const heightCSS = Math.round(widthCSS * 2 / 3);
+
+    canvas.style.width = widthCSS + "px";
+    canvas.style.height = heightCSS + "px";
+    canvas.width = Math.round(widthCSS * dpr);
+    canvas.height = Math.round(heightCSS * dpr);
+
+    const c = canvas.getContext("2d", { willReadFrequently: true });
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.imageSmoothingEnabled = true;
+    c.lineCap = "round";
+    c.lineJoin = "round";
+
+    // Latar putih
+    c.fillStyle = "#ffffff";
+    c.fillRect(0, 0, widthCSS, heightCSS);
+
+    setCtx(c);
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    pushUndo();
+  };
+
+  useEffect(() => {
+    initCanvasSize();
+    const onResize = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const temp = document.createElement("canvas");
+      temp.width = canvas.width;
+      temp.height = canvas.height;
+      const tctx = temp.getContext("2d");
+      tctx.drawImage(canvas, 0, 0);
+      initCanvasSize();
+      const c = canvasRef.current?.getContext("2d");
+      if (!c) return;
+      const dpr = getDPR();
+      const wCSS = parseInt(canvas.style.width);
+      const hCSS = parseInt(canvas.style.height);
+      c.drawImage(temp, 0, 0, temp.width / dpr, temp.height / dpr, 0, 0, wCSS, hCSS);
+      drawLogoIfAny();
+      pushUndo();
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const pushUndo = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const c = canvas.getContext("2d");
+    const img = c.getImageData(0, 0, canvas.width, canvas.height);
+    undoStackRef.current.push(img);
+    if (undoStackRef.current.length > 30) undoStackRef.current.shift();
+  };
+
+  const restoreFrom = (imgData) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const c = canvas.getContext("2d");
+    c.putImageData(imgData, 0, 0);
+    drawLogoIfAny();
+  };
+
+  const undo = () => {
+    if (undoStackRef.current.length <= 1) return;
+    const current = undoStackRef.current.pop();
+    redoStackRef.current.push(current);
+    const prev = undoStackRef.current[undoStackRef.current.length - 1];
+    restoreFrom(prev);
+  };
+
+  const redo = () => {
+    if (redoStackRef.current.length === 0) return;
+    const next = redoStackRef.current.pop();
+    if (!next) return;
+    pushUndo();
+    restoreFrom(next);
+  };
+
+  // ====== Util ======
+  const getPos = (e) => {
+    const canvas = canvasRef.current;
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX || (e.touches?.[0]?.clientX ?? 0)) - rect.left;
+    const y = (e.clientY || (e.touches?.[0]?.clientY ?? 0)) - rect.top;
+    return { x, y };
+  };
+
+  const finishStroke = () => {
+    drawLogoIfAny(); // pastikan logo selalu di atas
+  };
+
+  // ====== CRAYON BRUSH ======
+  // Implementasi: men-stamp partikel bulat kecil (grain) di sekitar jalur, dengan jitter.
+  const crayonStamp = (x, y) => {
+    if (!ctx) return;
+    const grains = Math.max(4, Math.round(brushSize * crayonDensity));
+    const radius = brushSize / 2;
+    ctx.save();
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = color + (color.length === 7 ? "" : "");
+    for (let i = 0; i < grains; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const r = Math.random() * radius;
+      const gx = x + Math.cos(ang) * r;
+      const gy = y + Math.sin(ang) * r;
+      const dot = Math.max(0.6, Math.random()) * (brushSize * 0.12);
+      ctx.globalAlpha = 0.15 + Math.random() * 0.25; // transparansi acak
+      ctx.beginPath();
+      ctx.arc(gx, gy, dot, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  };
+
+  const drawCrayonLine = (from, to) => {
+    // Interpolasi titik agar stamp merata
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const dist = Math.hypot(dx, dy);
+    const step = Math.max(1, brushSize * 0.4);
+    for (let i = 0; i <= dist; i += step) {
+      const t = i / dist;
+      crayonStamp(from.x + dx * t, from.y + dy * t);
+    }
+  };
+
+  // Penghapus: garis halus destination-out
+  const drawEraseLine = (from, to) => {
+    if (!ctx) return;
+    ctx.save();
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.strokeStyle = "rgba(0,0,0,1)";
+    ctx.lineWidth = brushSize;
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  const onPointerDown = (e) => {
+    if (!ctx) return;
+    canvasRef.current.setPointerCapture?.(e.pointerId);
+    const pos = getPos(e);
+
+    if (tool === "fill") {
+      pushUndo();
+      bucketFillAt(pos.x, pos.y, color, tolerance);
+      finishStroke();
+      return;
+    }
+
+    pushUndo();
+    setIsDrawing(true);
+    lastPointRef.current = pos;
+
+    if (tool === "crayon") {
+      crayonStamp(pos.x, pos.y);
+    } else if (tool === "eraser") {
+      drawEraseLine(pos, pos);
+    }
+  };
+
+  const onPointerMove = (e) => {
+    if (!isDrawing) return;
+    const pos = getPos(e);
+    const last = lastPointRef.current;
+
+    if (tool === "crayon") drawCrayonLine(last, pos);
+    if (tool === "eraser") drawEraseLine(last, pos);
+
+    lastPointRef.current = pos;
+  };
+
+  const onPointerUp = () => {
+    setIsDrawing(false);
+    finishStroke();
+  };
+
+  // ====== Bucket Fill ======
+  const hexToRgba = (hex) => {
+    const h = hex.replace("#", "");
+    const bigint = parseInt(h, 16);
+    const r = (bigint >> 16) & 255;
+    const g = (bigint >> 8) & 255;
+    const b = bigint & 255;
+    return [r, g, b, 255];
+  };
+
+  const colorMatch = (data, index, target, tol) => {
+    const r = data[index];
+    const g = data[index + 1];
+    const b = data[index + 2];
+    const a = data[index + 3];
+    return (
+      Math.abs(r - target[0]) <= tol &&
+      Math.abs(g - target[1]) <= tol &&
+      Math.abs(b - target[2]) <= tol &&
+      Math.abs(a - target[3]) <= tol
+    );
+  };
+
+  const bucketFillAt = (xCSS, yCSS, fillHex, tol = 20) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const c = canvas.getContext("2d", { willReadFrequently: true });
+
+    const dpr = getDPR();
+    const x = Math.floor(xCSS * dpr);
+    const y = Math.floor(yCSS * dpr);
+
+    const img = c.getImageData(0, 0, canvas.width, canvas.height);
+    const { data, width, height } = img;
+
+    const startIdx = (y * width + x) * 4;
+    const target = [data[startIdx], data[startIdx + 1], data[startIdx + 2], data[startIdx + 3]];
+    const fill = hexToRgba(fillHex);
+
+    if (
+      Math.abs(target[0] - fill[0]) <= tol &&
+      Math.abs(target[1] - fill[1]) <= tol &&
+      Math.abs(target[2] - fill[2]) <= tol &&
+      Math.abs(target[3] - fill[3]) <= tol
+    ) {
+      return;
+    }
+
+    const stack = [[x, y]];
+    const visited = new Uint8Array(width * height);
+
+    while (stack.length) {
+      const [cx, cy] = stack.pop();
+      if (cx < 0 || cy < 0 || cx >= width || cy >= height) continue;
+      const idx = (cy * width + cx) * 4;
+      if (visited[cy * width + cx]) continue;
+      if (!colorMatch(data, idx, target, tol)) continue;
+
+      data[idx] = fill[0];
+      data[idx + 1] = fill[1];
+      data[idx + 2] = fill[2];
+      data[idx + 3] = 255;
+
+      visited[cy * width + cx] = 1;
+      stack.push([cx + 1, cy]);
+      stack.push([cx - 1, cy]);
+      stack.push([cx, cy + 1]);
+      stack.push([cx, cy - 1]);
+    }
+
+    c.putImageData(img, 0, 0);
+  };
+
+  // ====== Logo ======
+  const drawLogoIfAny = () => {
+    if (!logoImg || !showLogo) return;
+    const canvas = canvasRef.current;
+    const c = canvas.getContext("2d");
+    const wCSS = parseInt(canvas.style.width);
+    const size = Math.round(Math.min(wCSS * 0.18, 180) * logoScale);
+    c.save();
+    c.globalCompositeOperation = "source-over";
+    c.drawImage(logoImg, 16, 16, size, size);
+    c.restore();
+  };
+
+  const handleLogoUpload = (file) => {
+    if (!file?.type.startsWith("image/")) return;
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      setLogoImg(img);
+      URL.revokeObjectURL(url);
+      drawLogoIfAny();
+    };
+    img.src = url;
+  };
+
+  // ====== Canvas Ops ======
+  const clearCanvas = () => {
+    const canvas = canvasRef.current;
+    const c = canvas.getContext("2d");
+    const w = parseInt(canvas.style.width);
+    const h = parseInt(canvas.style.height);
+    pushUndo();
+    c.save();
+    c.setTransform(getDPR(), 0, 0, getDPR(), 0, 0);
+    c.fillStyle = "#ffffff";
+    c.fillRect(0, 0, w, h);
+    c.restore();
+    setHasImage(false);
+    drawLogoIfAny();
+  };
+
+  const handleUpload = async (file) => {
+    if (!file) return;
+    const canvas = canvasRef.current;
+    const c = canvas.getContext("2d");
+    const wCSS = parseInt(canvas.style.width);
+    const hCSS = parseInt(canvas.style.height);
+
+    let src = "";
+    if (file.type.startsWith("image/")) {
+      src = URL.createObjectURL(file);
+    } else {
+      alert("Format tidak didukung. Gunakan PNG/JPG/SVG.");
+      return;
+    }
+
+    const img = new Image();
+    img.onload = () => {
+      pushUndo();
+      c.fillStyle = "#ffffff";
+      c.fillRect(0, 0, wCSS, hCSS);
+
+      const imgRatio = img.width / img.height;
+      const canvasRatio = wCSS / hCSS;
+      let drawW, drawH;
+      if (imgRatio > canvasRatio) {
+        drawW = wCSS;
+        drawH = Math.round(wCSS / imgRatio);
+      } else {
+        drawH = hCSS;
+        drawW = Math.round(hCSS * imgRatio);
+      }
+      const dx = Math.round((wCSS - drawW) / 2);
+      const dy = Math.round((hCSS - drawH) / 2);
+      c.drawImage(img, dx, dy, drawW, drawH);
+      setHasImage(true);
+      URL.revokeObjectURL(src);
+      drawLogoIfAny();
+    };
+    img.onerror = () => {
+      alert("Gagal memuat gambar. Pastikan file gambar valid.");
+      URL.revokeObjectURL(src);
+    };
+    img.src = src;
+  };
+
+  const onFileInput = (e) => {
+    const file = e.target.files?.[0];
+    handleUpload(file);
+    e.target.value = "";
+  };
+
+  const onDrop = (e) => {
+    e.preventDefault();
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      handleUpload(e.dataTransfer.files[0]);
+    }
+  };
+  const onDragOver = (e) => e.preventDefault();
+
+  const downloadPNG = () => {
+    const canvas = canvasRef.current;
+    const link = document.createElement("a");
+    link.download = `mewarnai-${Date.now()}.png`;
+    link.href = canvas.toDataURL("image/png");
+    link.click();
+  };
+
+  // ====== Template Loader ======
+  const loadTemplate = (dataUri) => {
+    const canvas = canvasRef.current;
+    const c = canvas.getContext("2d");
+    const wCSS = parseInt(canvas.style.width);
+    const hCSS = parseInt(canvas.style.height);
+    const img = new Image();
+    img.onload = () => {
+      pushUndo();
+      c.fillStyle = "#ffffff";
+      c.fillRect(0, 0, wCSS, hCSS);
+      // contain
+      const imgRatio = img.width / img.height;
+      const canvasRatio = wCSS / hCSS;
+      let drawW, drawH;
+      if (imgRatio > canvasRatio) {
+        drawW = wCSS;
+        drawH = Math.round(wCSS / imgRatio);
+      } else {
+        drawH = hCSS;
+        drawW = Math.round(hCSS * imgRatio);
+      }
+      const dx = Math.round((wCSS - drawW) / 2);
+      const dy = Math.round((hCSS - drawH) / 2);
+      c.drawImage(img, dx, dy, drawW, drawH);
+      setHasImage(true);
+      drawLogoIfAny();
+    };
+    img.src = `data:image/svg+xml;charset=utf8,${dataUri}`;
+  };
+
+  // ====== UI ======
+  return (
+    <div className="min-h-screen w-full bg-gradient-to-b from-slate-50 to-slate-100 text-slate-800">
+      <header className="sticky top-0 z-10 backdrop-blur bg-white/80 border-b border-slate-200">
+        <div className="mx-auto max-w-6xl px-4 py-3 flex items-center gap-3">
+          <div className="text-xl font-bold tracking-tight">🎨 Aplikasi Mewarnai</div>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            {/* Upload gambar utama */}
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl border bg-white hover:bg-slate-50 cursor-pointer text-sm">
+              ⬆️ Upload Gambar
+              <input type="file" accept="image/*" onChange={onFileInput} className="hidden" />
+            </label>
+
+            {/* Tools */}
+            <button
+              className={`px-3 py-2 rounded-2xl border text-sm ${tool === "crayon" ? "bg-slate-900 text-white" : "bg-white hover:bg-slate-50"}`}
+              onClick={() => setTool("crayon")} title="Kuas Crayon">
+              🖍️ Crayon
+            </button>
+            <button
+              className={`px-3 py-2 rounded-2xl border text-sm ${tool === "eraser" ? "bg-slate-900 text-white" : "bg-white hover:bg-slate-50"}`}
+              onClick={() => setTool("eraser")} title="Penghapus">
+              🧽 Hapus
+            </button>
+            <button
+              className={`px-3 py-2 rounded-2xl border text-sm ${tool === "fill" ? "bg-slate-900 text-white" : "bg-white hover:bg-slate-50"}`}
+              onClick={() => setTool("fill")} title="Ember Isi (Fill)">
+              🪣 Fill
+            </button>
+
+            {/* Warna & ukuran */}
+            <div className="px-3 py-2 rounded-2xl border bg-white text-sm flex items-center gap-2">
+              <input type="color" value={color} onChange={(e) => setColor(e.target.value)} aria-label="Warna" />
+              <span className="hidden sm:inline">Warna</span>
+            </div>
+            <div className="px-3 py-2 rounded-2xl border bg-white text-sm flex items-center gap-2">
+              <span className="hidden sm:inline">Kuas</span>
+              <input type="range" min={4} max={72} value={brushSize} onChange={(e)=>setBrushSize(parseInt(e.target.value))} />
+              <span>{brushSize}px</span>
+            </div>
+            <div className="px-3 py-2 rounded-2xl border bg-white text-sm flex items-center gap-2">
+              <span className="hidden sm:inline">Kepadatan Crayon</span>
+              <input type="range" min={0.2} max={1.2} step={0.1} value={crayonDensity} onChange={(e)=>setCrayonDensity(parseFloat(e.target.value))} />
+              <span>{crayonDensity.toFixed(1)}</span>
+            </div>
+            <div className="px-3 py-2 rounded-2xl border bg-white text-sm flex items-center gap-2">
+              <span className="hidden sm:inline">Toleransi Fill</span>
+              <input type="range" min={0} max={100} value={tolerance} onChange={(e)=>setTolerance(parseInt(e.target.value))} />
+              <span>{tolerance}</span>
+            </div>
+
+            {/* Undo/Redo/Clear/Download */}
+            <button className="px-3 py-2 rounded-2xl border bg-white hover:bg-slate-50 text-sm" onClick={undo} title="Undo">↩️ Undo</button>
+            <button className="px-3 py-2 rounded-2xl border bg-white hover:bg-slate-50 text-sm" onClick={redo} title="Redo">↪️ Redo</button>
+            <button className="px-3 py-2 rounded-2xl border bg-white hover:bg-slate-50 text-sm" onClick={clearCanvas} title="Bersihkan">🧼 Bersihkan</button>
+            <button className="px-3 py-2 rounded-2xl border bg-emerald-600 text-white hover:bg-emerald-700 text-sm" onClick={downloadPNG} title="Unduh PNG">⬇️ Unduh</button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl p-4">
+        {/* Kanvas */}
+        <div ref={containerRef} onDrop={onDrop} onDragOver={onDragOver} className="relative border-2 border-dashed rounded-3xl bg-white shadow-sm p-2">
+          <canvas
+            ref={canvasRef}
+            className="w-full h-auto rounded-2xl cursor-crosshair touch-none select-none"
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerUp}
+          />
+          {!hasImage && (
+            <div className="absolute inset-0 grid place-items-center pointer-events-none">
+              <div className="text-center text-slate-500">
+                <div className="text-6xl mb-2">🖼️</div>
+                <p className="font-medium">Tarik & taruh gambar ke sini</p>
+                <p className="text-sm">Atau pilih template di bawah (Buah, Sayur, Hewan, Transportasi)</p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Logo Controls */}
+        <section className="mt-4 grid gap-3 sm:grid-cols-3">
+          <div className="p-4 bg-white rounded-2xl shadow-sm border">
+            <h2 className="font-semibold mb-2">Logo Brand</h2>
+            <div className="flex items-center gap-2 text-sm mb-2">
+              <input id="tlogo" type="checkbox" checked={showLogo} onChange={(e)=>{setShowLogo(e.target.checked); drawLogoIfAny();}} />
+              <label htmlFor="tlogo">Tampilkan Logo di kiri atas</label>
+            </div>
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-2xl border bg-white hover:bg-slate-50 cursor-pointer text-sm">
+              🏷️ Upload Logo (PNG transparan ideal)
+              <input type="file" accept="image/*" className="hidden" onChange={(e)=>handleLogoUpload(e.target.files?.[0])} />
+            </label>
+            <div className="mt-3 text-sm flex items-center gap-2">
+              <span>Skala</span>
+              <input type="range" min={0.4} max={2} step={0.1} value={logoScale} onChange={(e)=>{setLogoScale(parseFloat(e.target.value)); drawLogoIfAny();}} />
+              <span>{logoScale.toFixed(1)}x</span>
+            </div>
+          </div>
+
+          <div className="p-4 bg-white rounded-2xl shadow-sm border">
+            <h2 className="font-semibold mb-2">Tips Gambar</h2>
+            <ul className="list-disc pl-5 text-sm leading-relaxed text-slate-600">
+              <li>Gunakan <b>line‑art hitam/putih</b> untuk hasil fill rapi.</li>
+              <li>Pastikan area tertutup rapat (tanpa celah kecil).</li>
+              <li>Resolusi tinggi (≥2000px sisi terpanjang) untuk hasil tajam.</li>
+              <li>SVG template akan diraster otomatis dan pas ke kanvas.</li>
+            </ul>
+          </div>
+
+          <div className="p-4 bg-white rounded-2xl shadow-sm border">
+            <h2 className="font-semibold mb-2">Cara Pakai Cepat</h2>
+            <ol className="list-decimal pl-5 text-sm leading-relaxed text-slate-600">
+              <li>Pilih template atau upload gambar sendiri.</li>
+              <li>Pakai <b>Crayon</b> untuk mewarnai, <b>Hapus</b> untuk menghapus, <b>Fill</b> untuk area tertutup.</li>
+              <li>Atur <b>Warna</b>, <b>Ukuran Kuas</b>, <b>Kepadatan Crayon</b>, <b>Toleransi Fill</b>.</li>
+              <li>Undo/Redo jika salah, lalu <b>Unduh PNG</b>.</li>
+            </ol>
+          </div>
+        </section>
+
+        {/* Template Gallery */}
+        <section className="mt-6 p-4 bg-white rounded-2xl shadow-sm border">
+          <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
+            <h2 className="font-semibold">Template Kategori</h2>
+            <div className="flex gap-2">
+              {Object.keys(templates).map((k)=> (
+                <button key={k} onClick={()=>setActiveCat(k)} className={`px-3 py-1.5 rounded-full border text-sm ${activeCat===k?"bg-slate-900 text-white":"bg-white hover:bg-slate-50"}`}>{k}</button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
+            {templates[activeCat].map((d,i)=> (
+              <button key={i} onClick={()=>loadTemplate(d)} className="aspect-square bg-slate-50 border rounded-xl overflow-hidden hover:shadow">
+                <img alt={`template-${i}`} src={`data:image/svg+xml;charset=utf8,${d}`} className="w-full h-full object-contain" />
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <footer className="text-center text-xs text-slate-500 mt-6">
+          Dibuat untuk kebutuhan internal — 100% berjalan di browser, gratis di‑host (GitHub Pages/Netlify). Tambahkan aset brand JBM/Intan Cemerlang sesuai kebutuhan.
+        </footer>
+      </main>
+    </div>
+  );
+}
